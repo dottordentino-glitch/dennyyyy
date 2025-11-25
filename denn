@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>2D Fortnite-like (Build & Battle)</title>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.55.2/dist/phaser.min.js"></script>
+  <style>
+    html,body { height:100%; margin:0; background:#111; }
+    #game-container { width:100%; height:100vh; display:flex; align-items:center; justify-content:center; }
+    .overlay { position: absolute; left: 12px; top: 12px; color: #fff; font-family: monospace; }
+    .center-msg { position:absolute; left:0; right:0; top:40%; text-align:center; font-family: Arial; color:#fff }
+    button { font-size:16px }
+  </style>
+</head>
+<body>
+  <div id="game-container"></div>
+  <div class="overlay" id="hud"></div>
+  <div class="center-msg" id="centerMsg"></div>
+
+<script>
+// Simple 2D build + battle demo using Phaser 3
+// Features:
+// - Player movement, jump
+// - Shoot bullets
+// - Place blocks (build)
+// - AI bots (enemies)
+// - Shrinking storm circle that deals damage outside
+// - Victory Royale when player is last alive
+
+const CONFIG = {
+  width: 1024,
+  height: 640,
+  pixelArt: false,
+  backgroundColor: '#87ceeb'
+};
+
+class MainScene extends Phaser.Scene {
+  constructor() {
+    super('MainScene');
+  }
+
+  preload() {
+    // We'll create simple textures at runtime
+  }
+
+  create() {
+    this.cameras.main.setBackgroundColor('#7ec0ee');
+
+    // Physics world bounds
+    this.physics.world.setBounds(0, 0, CONFIG.width, CONFIG.height);
+
+    // Create basic textures using graphics
+    this.createTextures();
+
+    // Groups
+    this.platforms = this.physics.add.staticGroup();
+    this.blocks = this.physics.add.staticGroup();
+    this.bullets = this.physics.add.group({ defaultKey: 'bullet', maxSize: 50 });
+    this.enemies = this.physics.add.group();
+
+    // ground
+    for (let x = 0; x < CONFIG.width; x += 64) {
+      const p = this.platforms.create(x + 32, CONFIG.height - 32, 'ground').setScale(1).refreshBody();
+    }
+
+    // player
+    this.player = this.physics.add.sprite(200, CONFIG.height - 150, 'player');
+    this.player.setCollideWorldBounds(true);
+    this.player.setSize(28, 40);
+    this.player.health = 100;
+    this.player.lastShot = 0;
+
+    // camera follow
+    this.cameras.main.startFollow(this.player, true, 0.08, 0.08);
+    this.cameras.main.setBounds(0, 0, CONFIG.width, CONFIG.height);
+
+    // collisions
+    this.physics.add.collider(this.player, this.platforms);
+    this.physics.add.collider(this.enemies, this.platforms);
+    this.physics.add.collider(this.blocks, this.platforms);
+    this.physics.add.collider(this.player, this.blocks);
+    this.physics.add.collider(this.enemies, this.blocks);
+
+    // bullets collision
+    this.physics.add.overlap(this.bullets, this.enemies, this.hitEnemy, null, this);
+    this.physics.add.overlap(this.bullets, this.player, this.hitPlayer, null, this);
+
+    // enemy bullets group
+    this.enemyBullets = this.physics.add.group({ defaultKey: 'bullet', maxSize: 100 });
+    this.physics.add.overlap(this.enemyBullets, this.player, this.hitPlayer, null, this);
+    this.physics.add.overlap(this.enemyBullets, this.enemies, (b,e)=>{ b.destroy(); }, null, this);
+
+    // input
+    this.keys = this.input.keyboard.addKeys({ left: 'A', right: 'D', up: 'W', build: 'B', shoot: 'SPACE' });
+    this.input.on('pointerdown', (pointer) => { this.pointer = pointer; this.pointer.isDown = true; });
+    this.input.on('pointerup', (pointer) => { if (this.pointer) this.pointer.isDown = false; });
+
+    // Build indicator
+    this.buildPreview = this.add.image(0,0,'block').setAlpha(0.6).setVisible(false);
+
+    // Create enemies
+    for (let i = 0; i < 6; i++) this.spawnEnemy(Phaser.Math.Between(400, CONFIG.width - 100), 100);
+
+    // Storm (circle)
+    this.storm = {
+      x: CONFIG.width/2,
+      y: CONFIG.height/2,
+      radius: Math.max(CONFIG.width, CONFIG.height) * 0.6,
+      shrinkRate: 10, // pixels per 5 seconds
+      lastShrink: 0
+    };
+    this.stormGraphics = this.add.graphics();
+
+    // HUD
+    this.hud = document.getElementById('hud');
+    this.centerMsg = document.getElementById('centerMsg');
+
+    // Game state
+    this.gameOver = false;
+    this.roundStart = this.time.now;
+
+    // Simple bot update timer
+    this.time.addEvent({ delay: 500, loop: true, callback: this.updateBots, callbackScope: this });
+  }
+
+  createTextures() {
+    // player
+    let g = this.make.graphics({x:0,y:0, add:false});
+    g.fillStyle(0x1f8ef1,1); g.fillRoundedRect(0,0,36,48,6); g.generateTexture('player',36,48); g.clear();
+    // enemy
+    g.fillStyle(0xd35454,1); g.fillRoundedRect(0,0,36,48,6); g.generateTexture('enemy',36,48); g.clear();
+    // ground
+    g.fillStyle(0x6b4f2e,1); g.fillRect(0,0,64,64); g.generateTexture('ground',64,64); g.clear();
+    // block
+    g.fillStyle(0xa1a1a1,1); g.fillRect(0,0,48,48); g.generateTexture('block',48,48); g.clear();
+    // bullet
+    g.fillStyle(0xffff00,1); g.fillRect(0,0,10,4); g.generateTexture('bullet',10,4); g.clear();
+  }
+
+  spawnEnemy(x,y){
+    const e = this.enemies.create(x,y,'enemy');
+    e.setCollideWorldBounds(true);
+    e.setBounce(0.1);
+    e.setSize(28,40);
+    e.health = 60;
+    e.lastShot = 0;
+    e.target = this.player;
+    return e;
+  }
+
+  hitEnemy(bullet, enemy){
+    if (!bullet.active || !enemy.active) return;
+    bullet.destroy();
+    enemy.health -= 30;
+    if (enemy.health <= 0) {
+      enemy.destroy();
+      this.checkVictory();
+    }
+  }
+
+  hitPlayer(bullet, player){
+    if (!bullet.active || !player.active) return;
+    if (bullet.active) bullet.destroy();
+    player.health -= 15;
+    if (player.health <= 0) {
+      player.destroy();
+      this.onPlayerDeath();
+    }
+  }
+
+  onPlayerDeath(){
+    this.gameOver = true;
+    this.centerMsg.innerHTML = '<h1>Game Over</h1><p>Sei stato eliminato.</p><button onclick="location.reload()">Ricomincia</button>';
+  }
+
+  checkVictory(){
+    // victory if all enemies dead and player alive
+    if (this.enemies.countActive(true) === 0 && this.player && this.player.active) {
+      this.gameOver = true;
+      this.centerMsg.innerHTML = '<h1>VICTORY ROYALE!</h1><p>Sei l\'ultimo rimasto.</p><button onclick="location.reload()">Ricomincia</button>';
+    }
+  }
+
+  update(time, delta) {
+    if (this.gameOver) return;
+
+    // player controls
+    if (this.player && this.player.active) {
+      const speed = 200;
+      if (this.keys.left.isDown) { this.player.setVelocityX(-speed); }
+      else if (this.keys.right.isDown) { this.player.setVelocityX(speed); }
+      else { this.player.setVelocityX(0); }
+      if (Phaser.Input.Keyboard.JustDown(this.keys.up) && this.player.body.onFloor()) { this.player.setVelocityY(-420); }
+
+      // shooting with mouse or space
+      if ((this.pointer && this.pointer.isDown) || Phaser.Input.Keyboard.JustDown(this.keys.shoot)) {
+        if (time - this.player.lastShot > 250) {
+          this.fireBullet(this.player.x, this.player.y, this.input.activePointer.worldX, this.input.activePointer.worldY, false);
+          this.player.lastShot = time;
+        }
+      }
+
+      // Build preview
+      if (this.keys.build.isDown) {
+        const worldPoint = this.input.activePointer.positionToCamera(this.cameras.main);
+        const snapX = Math.round(worldPoint.x / 48) * 48;
+        const snapY = Math.round(worldPoint.y / 48) * 48;
+        this.buildPreview.setVisible(true).setPosition(snapX, snapY);
+        if (this.pointer && this.pointer.isDown && time - (this.lastBuildAt||0) > 300) {
+          // create a block if empty
+          const existing = this.blocks.getChildren().find(b=>Math.abs(b.x - snapX) < 4 && Math.abs(b.y - snapY) < 4);
+          if (!existing) {
+            const b = this.blocks.create(snapX, snapY, 'block');
+            b.refreshBody();
+            this.physics.add.collider(b, this.player);
+            this.physics.add.collider(b, this.enemies);
+            this.lastBuildAt = time;
+          }
+        }
+      } else {
+        this.buildPreview.setVisible(false);
+      }
+
+    }
+
+    // enemies simple AI
+    this.enemies.getChildren().forEach(e=>{
+      if (!e.active) return;
+      // if no target or target dead, find nearest alive player (we only have one)
+      if (!this.player || !this.player.active) return;
+      const dir = this.player.x < e.x ? -1 : 1;
+      // move towards player slowly
+      e.setVelocityX(dir * 100 * (Phaser.Math.Between(70,120)/100));
+      // random jump
+      if (Phaser.Math.Between(0,1000) < 8 && e.body.onFloor()) e.setVelocityY(-340);
+      // shoot if roughly aligned
+      if (Math.abs(this.player.x - e.x) < 400 && time - e.lastShot > 800) {
+        this.fireBullet(e.x, e.y, this.player.x, this.player.y, true);
+        e.lastShot = time;
+      }
+    });
+
+    // storm handling: shrink every few seconds
+    if (time - this.storm.lastShrink > 5000) {
+      this.storm.radius = Math.max(80, this.storm.radius - this.storm.shrinkRate);
+      // optional: move center slightly
+      this.storm.x += Phaser.Math.Between(-20,20);
+      this.storm.y += Phaser.Math.Between(-20,20);
+      this.storm.lastShrink = time;
+    }
+
+    // storm graphics (dark overlay with transparent circle)
+    this.stormGraphics.clear();
+    this.stormGraphics.fillStyle(0x000000, 0.55);
+    this.stormGraphics.fillRect(this.cameras.main.scrollX, this.cameras.main.scrollY, CONFIG.width, CONFIG.height);
+    this.stormGraphics.beginPath();
+    this.stormGraphics.fillStyle(0xffffff,1);
+    this.stormGraphics.arc(this.storm.x, this.storm.y, this.storm.radius, 0, Math.PI*2, false);
+    // use blend mode to clear circle
+    this.stormGraphics.setBlendMode(Phaser.BlendModes.ERASE);
+    this.stormGraphics.fillPath();
+    this.stormGraphics.setBlendMode(Phaser.BlendModes.NORMAL);
+
+    // damage players/enemies outside storm
+    const outsideDamage = 6 * delta/1000; // per second scaled
+    if (this.player && this.player.active) {
+      const dx = this.player.x - this.storm.x; const dy = this.player.y - this.storm.y;
+      if (Math.sqrt(dx*dx + dy*dy) > this.storm.radius) {
+        this.player.health -= outsideDamage;
+        if (this.player.health <= 0) { this.player.destroy(); this.onPlayerDeath(); }
+      }
+    }
+    this.enemies.getChildren().forEach(e=>{
+      if (!e.active) return;
+      const dx = e.x - this.storm.x; const dy = e.y - this.storm.y;
+      if (Math.sqrt(dx*dx + dy*dy) > this.storm.radius) {
+        e.health -= outsideDamage;
+        if (e.health <= 0) { e.destroy(); this.checkVictory(); }
+      }
+    });
+
+    // HUD update
+    const enemiesLeft = this.enemies.countActive(true);
+    const health = this.player && this.player.active ? Math.max(0, Math.floor(this.player.health)) : 0;
+    this.hud.innerHTML = `Salute: ${health} &nbsp;|&nbsp; Nemici rimasti: ${enemiesLeft} &nbsp;|&nbsp; Tempesta raggio: ${Math.floor(this.storm.radius)}`;
+  }
+
+  fireBullet(x,y,targetX,targetY, fromEnemy=false){
+    const speed = fromEnemy ? 300 : 500;
+    const group = fromEnemy ? this.enemyBullets : this.bullets;
+    const b = group.get(x, y, 'bullet');
+    if (!b) return;
+    b.setActive(true); b.setVisible(true);
+    b.body.allowGravity = false;
+    b.setDepth(10);
+    b.setPosition(x + (targetX > x ? 20 : -20), y);
+    this.physics.world.enable(b);
+    const angle = Phaser.Math.Angle.Between(x, y, targetX, targetY);
+    b.setRotation(angle);
+    b.setVelocity(Math.cos(angle) * speed, Math.sin(angle) * speed);
+    // destroy after some time
+    this.time.addEvent({ delay: 2000, callback: ()=>{ if (b) b.destroy(); } });
+  }
+
+  updateBots(){
+    // cleanup bullets out of world
+    this.bullets.getChildren().forEach(b=>{ if (b.x < 0 || b.x > CONFIG.width || b.y < 0 || b.y > CONFIG.height) b.destroy(); });
+    this.enemyBullets.getChildren().forEach(b=>{ if (b.x < 0 || b.x > CONFIG.width || b.y < 0 || b.y > CONFIG.height) b.destroy(); });
+  }
+}
+
+const game = new Phaser.Game(Object.assign({
+  type: Phaser.AUTO,
+  parent: 'game-container',
+  scene: [MainScene],
+  physics: {
+    default: 'arcade',
+    arcade: { gravity: { y: 900 }, debug: false }
+  }
+}, CONFIG));
+
+</script>
+</body>
+</html>
